@@ -1,135 +1,187 @@
 #!/usr/bin/env python3
+"""
+Dental X-Ray Image Enhancement Pipeline
 
-from matplotlib import pyplot as plt  # isort:skip
+Enhances 16-bit grayscale dental x-ray images via unsharp masking,
+NLM + bilateral denoising, and levels adjustment.
+
+Usage:
+    python main.py <image.tiff> [image2.tiff ...]
+
+    # Override defaults:
+    python main.py image.tiff --sigma 9.5 --amount 4.5 --nlm-h 3
+"""
+
+import argparse
+import sys
+from pathlib import Path
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter, maximum_filter, median_filter, minimum_filter
+from scipy.ndimage import gaussian_filter
 
 
 def levels(
-    img: np.ndarray, in_black: int, in_white: int, in_gamma: float, out_black: int, out_white: int
+    img: np.ndarray,
+    in_black: int,
+    in_white: int,
+    in_gamma: float,
+    out_black: int = 0,
+    out_white: int = 65535,
 ) -> np.ndarray:
-    dt = img.dtype
-    max_val = 255 if dt == np.uint8 else 65535
+    """Apply levels adjustment to a 16-bit image."""
+    max_val = 65535 if img.dtype == np.uint16 else 255
     img = img.astype("float32")
-    img = np.clip((img - in_black) / (in_white - in_black), 0, max_val)
+    img = np.clip((img - in_black) / (in_white - in_black), 0, 1)
     img = (img ** (1 / in_gamma)) * (out_white - out_black) + out_black
-    img = np.clip(img, 0, max_val).astype(dt)
-    return img
+    return np.clip(img, 0, max_val).astype(np.uint16)
+
+
+def enhance_dental_xray(
+    img: np.ndarray,
+    *,
+    unsharp_sigma: float = 9.5,
+    unsharp_amount: float = 4.5,
+    nlm_h: int = 3,
+    nlm_template: int = 7,
+    nlm_search: int = 21,
+    bilateral_d: int = 5,
+    bilateral_sigma_color: float = 10,
+    bilateral_sigma_space: float = 10,
+    levels_black: float = 46,
+    levels_white: float = 100,
+    levels_gamma: float = 0.92,
+) -> np.ndarray:
+    """
+    Enhance a 16-bit grayscale dental x-ray image.
+
+    Parameters
+    ----------
+    img : np.ndarray
+        Input 16-bit grayscale image (uint16).
+    unsharp_sigma : float
+        Gaussian sigma for unsharp mask (controls detail scale).
+    unsharp_amount : float
+        Strength of the unsharp mask.
+    nlm_h : int
+        NLM filter strength (0 to disable). Higher = more denoising.
+    nlm_template : int
+        NLM template window size (must be odd).
+    nlm_search : int
+        NLM search window size (must be odd).
+    bilateral_d : int
+        Bilateral filter diameter (0 to disable).
+    bilateral_sigma_color : float
+        Bilateral filter color sigma.
+    bilateral_sigma_space : float
+        Bilateral filter spatial sigma.
+    levels_black : float
+        Input black point as percentage of full range (0-100).
+    levels_white : float
+        Input white point as percentage of full range (0-100).
+    levels_gamma : float
+        Gamma correction value.
+
+    Returns
+    -------
+    np.ndarray
+        Enhanced 16-bit grayscale image (uint16).
+    """
+    img = img.copy()
+
+    # some of the max-range pixels seem to be invalid
+    img[img == 65535] = int(np.mean(img))
+
+    # normalize
+    eq = cv2.normalize(img, None, 0, 65535, cv2.NORM_MINMAX)
+
+    # unsharp mask
+    eq_float = (eq / 65535.0).astype("float32")
+    blurred = gaussian_filter(eq_float, sigma=unsharp_sigma)
+    mask = eq_float - blurred
+    sharp = np.clip(eq_float + mask * unsharp_amount, 0.0, 1.0)
+
+    # texture-preserve denoise
+    if nlm_h > 0:
+        sharp_8 = (sharp * 255).astype(np.uint8)
+        denoised_8 = cv2.fastNlMeansDenoising(
+            sharp_8, h=nlm_h, templateWindowSize=nlm_template, searchWindowSize=nlm_search
+        )
+        denoised = denoised_8.astype("float32") / 255.0
+    else:
+        denoised = sharp
+
+    # additional smoothing for denoise
+    if bilateral_d > 0:
+        smoothed = cv2.bilateralFilter(
+            denoised, bilateral_d, bilateral_sigma_color, bilateral_sigma_space
+        )
+    else:
+        smoothed = denoised
+
+    # final levels
+    smoothed_16 = (smoothed * 65535).astype(np.uint16)
+    result = levels(
+        smoothed_16,
+        in_black=int((levels_black / 100) * 65535),
+        in_white=int((levels_white / 100) * 65535),
+        in_gamma=levels_gamma,
+    )
+
+    return result
 
 
 def main() -> None:
-    for img_name in ["img_3540.tiff", "img_3829.tiff", "img_3828-1.tiff"]:
-        img = cv2.imread(img_name, -1)
-        img8 = cv2.convertScaleAbs(img, alpha=(255.0 / 65535.0))
-        # eq = cv2.equalizeHist(img8)
-        # print(img[-1, :])
-        # print(np.mean(img))
-        img[img == 65535] = np.mean(img)
-        # img[img == 65535] = np.max(img)
-        # img[img == 65535] = np.min(img)
-        # print(img[-1, :])
+    parser = argparse.ArgumentParser(description="Enhance dental x-ray images")
+    parser.add_argument("images", nargs="+", help="Input TIFF image(s)")
+    parser.add_argument(
+        "--sigma", type=float, default=9.5, help="Unsharp mask sigma (default: 9.5)"
+    )
+    parser.add_argument(
+        "--amount", type=float, default=4.5, help="Unsharp mask amount (default: 4.5)"
+    )
+    parser.add_argument(
+        "--nlm-h", type=int, default=0, help="NLM filter strength, 0=off (default: 0)"
+    )
+    parser.add_argument(
+        "--levels-black", type=float, default=46, help="Levels black point %% (default: 46)"
+    )
+    parser.add_argument(
+        "--levels-white", type=float, default=100, help="Levels white point %% (default: 100)"
+    )
+    parser.add_argument(
+        "--levels-gamma", type=float, default=0.92, help="Levels gamma (default: 0.92)"
+    )
+    parser.add_argument(
+        "--suffix", default="_processed", help="Output filename suffix (default: _processed)"
+    )
+    args = parser.parse_args()
 
-        eq = cv2.normalize(img, None, 0, (2**16) - 1, cv2.NORM_MINMAX)
+    for img_path in args.images:
+        path = Path(img_path)
+        if not path.exists():
+            print(f"File not found: {path}", file=sys.stderr)
+            continue
 
-        low_thresh = np.percentile(eq, 50)
-        high_thresh = np.percentile(eq, 90)
+        img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        if img is None:
+            print(f"Failed to read: {path}", file=sys.stderr)
+            continue
 
-        base = np.zeros(img.shape, img.dtype)
-        low_base = eq.copy()
-        mid_base = eq.copy()
-        high_base = eq.copy()
-
-        # eq[eq < low_thresh] = np.mean(eq)
-
-        low_base[low_base > low_thresh] = 0
-        mid_base[(mid_base <= low_thresh) | (mid_base >= high_thresh)] = 0
-        high_base[high_base < high_thresh] = 0
-
-        base += low_base  # (0.2 * low_base).astype("uint16")
-        # base += (0.5 * mid_base).astype("uint16")
-        # base += (1.0 * high_base).astype("uint16")
-
-        print((eq / 65535.0).dtype)
-        denoise = cv2.bilateralFilter((eq / 65535.0).astype("float32"), 5, 100, 100)
-
-        clahe = cv2.createCLAHE(clipLimit=30, tileGridSize=(15, 15))
-
-        eq2 = cv2.normalize(denoise, None, 0, (2**16) - 1, cv2.NORM_MINMAX)
-
-        # leveled = levels(
-        #     eq,  # (denoise * 65535).astype("uint16"),
-        #     int((16.87 / 100) * 65535),
-        #     int((94.79 / 100) * 65535),
-        #     0.44,
-        #     0,
-        #     65535,
-        # )
-
-        leveled = levels(
-            eq,  # (denoise * 65535).astype("uint16"),
-            int((31.27 / 100) * 65535),
-            int((90.07 / 100) * 65535),
-            0.28,
-            0,
-            65535,
+        print(f"Processing {path} ({img.shape}, {img.dtype})...")
+        result = enhance_dental_xray(
+            img,
+            unsharp_sigma=args.sigma,
+            unsharp_amount=args.amount,
+            nlm_h=args.nlm_h,
+            levels_black=args.levels_black,
+            levels_white=args.levels_white,
+            levels_gamma=args.levels_gamma,
         )
 
-        # plt.hist(eq.ravel(), 65535, [0, 65535])
-        # plt.show()
-
-        unsharp_sigma = 9.5
-        unsharp_amount = 4.5
-        eq_float = (eq / 65535.0).astype("float32")
-        blurred = gaussian_filter(eq_float, sigma=unsharp_sigma)
-        # blurred = median_filter(eq_float, size=20)
-        # blurred = maximum_filter(eq_float, size=5)
-        # blurred = minimum_filter(eq_float, size=5)
-        mask = eq_float - blurred
-        sharp = eq_float + mask * unsharp_amount
-        sharp = np.clip(sharp, 0.0, 1.0)
-        sharp = (sharp * 65535).astype(np.uint16)
-
-        sharp_denoise = cv2.bilateralFilter((sharp / 65535.0).astype("float32"), 5, 10, 10)
-
-        sharp_leveled = levels(
-            # sharp,
-            (sharp_denoise * 65535).astype("uint16"),
-            int((46 / 100) * 65535),
-            int((100 / 100) * 65535),
-            0.92,
-            0,
-            65535,
-        )
-
-        adaptive_eq = clahe.apply(sharp_leveled)
-
-        kernel = np.ones((3, 3), np.uint16)
-        # opening = cv2.morphologyEx(sharp, cv2.MORPH_OPEN, kernel)
-        # opening = (
-        #     eq
-        #     + cv2.morphologyEx(eq, cv2.MORPH_TOPHAT, kernel)
-        #     - cv2.morphologyEx(eq, cv2.MORPH_BLACKHAT, kernel)
-        # )
-
-        while True:
-            key = cv2.waitKey(1) & 0xFF
-            if key in [ord("q"), 27]:
-                break
-            # cv2.imshow("float", base)
-            # cv2.imshow("float", eq)
-            # cv2.imshow("float", eq2)
-            # cv2.imshow("float", denoise)
-            # cv2.imshow("float", leveled)
-            # cv2.imshow("float", adaptive_eq)
-            # cv2.imshow("float", opening)
-            # cv2.imshow("float", sharp_denoise)
-            cv2.imshow("float", sharp_leveled)
-
-            # 46, 0.92
-
-        cv2.imwrite(img_name.replace(".tiff", "") + "_processed.tiff", eq)
+        out_path = path.parent / (path.stem + args.suffix + path.suffix)
+        cv2.imwrite(str(out_path), result)
+        print(f"  -> {out_path}")
 
 
 if __name__ == "__main__":
