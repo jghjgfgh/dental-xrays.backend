@@ -13,6 +13,27 @@ It will generate a file in the same folder with a suffix+extension of `_processe
 
 Run it with no arguments to see the options.
 
+### `main_v3.py`
+Current PoC which attempts to find a "noise prior" image via overly aggressive NLM-based denoising, then denoise by subtracting that from the base image.
+
+Run it as `./main_v3.py <image>`.
+
+Some recommended options:
+
+```
+# Conservative (preserve all texture, just reduce obvious noise)
+./main_v3.py <image> --nlm-h 10 --noise-atten 0.5 --detail-thresh 0.10
+
+# Balanced (good default)
+./main_v3.py <image> --nlm-h 12 --noise-atten 0.7 --detail-thresh 0.08
+
+# Aggressive (smoother, still better than raw NLM)
+./main_v3.py <image> --nlm-h 20 --noise-atten 0.85 --detail-thresh 0.05
+
+# Debug mode to see what's happening at each step, generates a bunch of suffix-named files...
+./main_v3.py <image> --nlm-h 12 --debug
+```
+
 ## Example Images
 
 We use `bmp16gray2tiff.py` to convert from the weird 16-bit BMP that the software generates into a TIFF which can actually be used by most software as a 16-bit greyscale image.
